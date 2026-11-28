@@ -1,4 +1,4 @@
-import { cleanCaption, languageOf, orderedItems, SpeechGate } from './core.js';
+import { presentationClause, cleanCaption, languageOf, orderedItems, SpeechGate } from './core.js';
 const $ = id => document.getElementById(id);
 const items = new Map();
 let mode = 'idle', configured = false, server = { liveTranslation: true, sampleRate: 24000, continuous: false }, epoch = 0, run = null, started = 0, demoTimer, clockTimer;
@@ -13,6 +13,7 @@ function setMode(next) {
   $('start').classList.toggle('recording', mode === 'live');
   $('start').textContent = mode === 'live' ? '■ Stop listening' : mode === 'connecting' ? 'Connecting…' : mode === 'finishing' ? 'Finishing captions…' : '● Start listening';
   $('start').disabled = ['connecting','finishing','demo'].includes(mode);
+  $('direction').disabled = mode !== 'idle';
   $('microphone').disabled = mode !== 'idle';
   $('demo').disabled = ['connecting','live','finishing'].includes(mode);
   $('demo').textContent = mode === 'demo' ? '■ Stop sample' : 'Try a sample conversation ↗';
@@ -25,6 +26,9 @@ function itemFor(id) {
 }
 function sorted() { return orderedItems([...items.values()]); }
 function sourceText(item) { return cleanCaption(item.raw, settings.clean); }
+function recordedTranslation(item, lang) {
+  return item.presentation && item.shownRevision !== item.revision ? '' : item[lang];
+}
 function showCurrent() {
   const item = sorted().filter(i => sourceText(i) || i.en || i.ja).at(-1);
   renderStage(item);
@@ -54,7 +58,7 @@ function renderHistory() {
     for (const lang of ['en','ja']) {
       const p = document.createElement('p'); p.lang = lang;
       const label = document.createElement('span'); label.className = 'phrase-state'; label.textContent = lang === source ? 'Original' : item.pending ? 'Translating…' : 'Translation'; p.append(label);
-      p.append(document.createTextNode(lang === source ? sourceText(item) : item[lang] || ''));
+      p.append(document.createTextNode(lang === source ? sourceText(item) : recordedTranslation(item, lang) || ''));
       if (item.error && lang !== source) { const retry = document.createElement('button'); retry.textContent = 'Retry translation'; retry.onclick = () => translate(item); p.append(retry); }
       row.append(p);
     }
@@ -154,9 +158,9 @@ function stageStatus() {
 let idleTimer;
 function wakeStage() { $('stage').classList.remove('idle'); clearTimeout(idleTimer); idleTimer = setTimeout(() => $('stage').classList.add('idle'), 3000); }
 function refresh() { showCurrent(); renderHistory(); }
-async function translate(item, attempt = 0) {
+async function translate(item, attempt = 0, draft = null) {
   clearTimeout(item.timer); item.timer = null;
-  const text = sourceText(item); if (!text) { item.pending = false; refresh(); return; }
+  const text = draft ?? sourceText(item); if (!text) { item.pending = false; refresh(); return; }
   if (item.busy) { item.dirty = true; return; }
   const revision = item.revision, generation = epoch;
   item.busy = true; item.dirty = false; item.pending = true; item.error = '';
@@ -164,9 +168,12 @@ async function translate(item, attempt = 0) {
   const timeout = setTimeout(() => controller.abort(), 20000);
   let retryIn = 0;
   try {
-    const list = sorted(), index = list.indexOf(item);
-    const context = list.slice(Math.max(0, index - 6), index).map(i => sourceText(i).slice(0,3000));
-    const response = await fetch('/api/translate', { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: text.slice(-3000), context, clean: settings.clean }) });
+    let context = [];
+    if (!item.presentation) {
+      const list = sorted(), index = list.indexOf(item);
+      context = list.slice(Math.max(0, index - 6), index).map(i => sourceText(i).slice(0,3000));
+    }
+    const response = await fetch('/api/translate', { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: text.slice(-3000), presentation: item.presentation, context, clean: settings.clean }) });
     const result = await response.json();
     if (generation !== epoch) return;
     // Server busy: back off and retry final phrases instead of asking the user to.
@@ -174,24 +181,34 @@ async function translate(item, attempt = 0) {
     if (!response.ok) throw new Error(result.error || 'Translation unavailable.');
     // Show the newest translation received so far, even for an older revision of a
     // live phrase; an older response never replaces a newer one already shown.
-    if (revision > (item.shownRevision ?? -1)) { item.en = result.en; item.ja = result.ja; item.source = result.source; item.shownRevision = revision; }
-    if (revision === item.revision) item.pending = false;
+    if ((!draft || !item.final) && revision > (item.shownRevision ?? -1)) { item.en = result.en; item.ja = result.ja; item.source = result.source; item.shownRevision = revision; }
+    if (revision === item.revision || (draft && !item.final)) item.pending = false;
   } catch (error) {
     // Live-phrase failures are silent: the final phrase is translated anyway.
-    if (generation === epoch && revision === item.revision) {
+    if (generation === epoch && (revision === item.revision || (draft && !item.final))) {
       item.pending = false;
       if (item.final) item.error = error.name === 'AbortError' ? 'Translation timed out. Retry below.' : error.message;
     }
   } finally {
     clearTimeout(timeout); item.busy = false; if (item.controller === controller) item.controller = null;
     if (generation === epoch) {
-      refresh();
+      showCurrent();
+      if (item.final) renderHistory();
       if (retryIn) item.timer = setTimeout(() => translate(item, attempt + 1), retryIn);
-      else if (item.dirty || revision !== item.revision) item.timer = setTimeout(() => translate(item), item.final ? 0 : 450);
+      else if ((item.final || !draft) && (item.dirty || revision !== item.revision)) item.timer = setTimeout(() => translate(item), item.final ? 0 : 450);
     }
   }
 }
 function queueTranslation(item) {
+  if (item.presentation && !item.final) {
+    if (item.drafted) return;
+    const clause = presentationClause(sourceText(item));
+    if (clause && ![...items.values()].some(other => other.busy || (other.final && other.pending))) {
+      item.drafted = true;
+      translate(item, 0, clause);
+    }
+    return;
+  }
   if (!item.final && !server.liveTranslation) return; // local mode: translate complete phrases only
   item.pending = true;
   // A final phrase takes priority: cancel any in-flight live translation (freeing its
@@ -223,11 +240,16 @@ function onSpeech(event, session) {
   if (event.type === 'committed') { const item = itemFor(session.prefix + event.id); item.previous = event.previous ? session.prefix + event.previous : null; refresh(); }
   if (event.type === 'partial' || event.type === 'final') {
     const item = itemFor(session.prefix + event.id);
+    item.presentation = session.presentation;
+    if (item.presentation) item.source = 'en';
     item.raw = event.type === 'final' ? event.text : item.raw + (event.delta || '');
     // Keep the previous translation visible (marked provisional) until a newer one arrives.
     item.revision++; item.final = event.type === 'final'; item.error = '';
+    if (item.final && item.presentation && !sourceText(item)) { item.controller?.abort(); item.en = ''; item.ja = ''; }
     if (item.final) session.pendingTurns = Math.max(0, session.pendingTurns - 1);
-    queueTranslation(item); refresh();
+    queueTranslation(item);
+    showCurrent();
+    if (item.final) renderHistory();
   }
   if (event.type === 'caption-error') { session.pendingTurns = Math.max(0, session.pendingTurns - 1); notice(event.message); }
   if (event.type === 'finishing') session.finishAcknowledged = true;
@@ -242,7 +264,7 @@ async function startListening() {
   for (const [id] of items) if (id.startsWith('demo-')) items.delete(id);
   renderHistory();
   notice(); setMode('connecting'); status('Connecting microphone');
-  const session = { prefix: crypto.randomUUID(), gate: new SpeechGate(), pendingTurns: 0 }; run = session;
+  const session = { presentation: server.provider === 'local' && $('direction').value === 'presentation', prefix: crypto.randomUUID(), gate: new SpeechGate(), pendingTurns: 0 }; run = session;
   try {
     session.stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: $('microphone').value ? { exact: $('microphone').value } : undefined, echoCancellation: !server.continuous, noiseSuppression: !server.continuous, autoGainControl: !server.continuous, channelCount: 1 } });
     if (run !== session) { await releaseAudio(session); return; }
@@ -255,12 +277,12 @@ async function startListening() {
     session.node = new AudioWorkletNode(session.context,'pcm-capture',{ processorOptions: { rate: server.sampleRate } });
     const mute = session.context.createGain(); mute.gain.value = 0;
     session.context.createMediaStreamSource(session.stream).connect(session.node); session.node.connect(mute).connect(session.context.destination);
-    session.socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/listen`);
+    session.socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/listen${session.presentation ? "/presentation" : ""}`);
     session.connectTimer = setTimeout(() => { if (mode === 'connecting' && run === session) { notice('Speech service did not become ready. Check your API configuration.'); endSession('Connection timed out'); } }, 20000);
     session.socket.onmessage = message => {
       let event; try { event = JSON.parse(message.data); } catch { return; }
       if (run !== session) return;
-      if (event.type === 'ready') { clearTimeout(session.connectTimer); setMode('live'); startClock(); status('Listening · English ↔ 日本語'); $('stage-label').textContent = 'LIVE CONVERSATION'; }
+      if (event.type === 'ready') { clearTimeout(session.connectTimer); setMode('live'); startClock(); status(session.presentation ? 'Listening · English → 日本語' : 'Listening · English ↔ 日本語'); $('stage-label').textContent = session.presentation ? 'LIVE PRESENTATION' : 'LIVE CONVERSATION'; }
       onSpeech(event, session);
     };
     session.socket.onclose = () => { if (run === session) { notice('Speech connection closed. Start listening to reconnect.'); endSession('Disconnected'); } };
@@ -336,14 +358,14 @@ $('clear').onclick = () => {
   $('caption-note').textContent = 'Both languages appear here as you speak.';
 };
 $('download').onclick = () => {
-  const line = (i, lang) => (i.source || languageOf(i.raw)) === lang ? sourceText(i) : i[lang] || '[Translation unavailable]';
+  const line = (i, lang) => (i.source || languageOf(i.raw)) === lang ? sourceText(i) : recordedTranslation(i, lang) || '[Translation unavailable]';
   const text = sorted().filter(i => i.final).map(i => `${i.time}\nEN: ${line(i, 'en')}\nJA: ${line(i, 'ja')}`).join('\n\n');
   const url = URL.createObjectURL(new Blob([`Babelfish · English / 日本語\n\n${text}`], { type: 'text/plain;charset=utf-8' }));
   const a = document.createElement('a'); a.href = url; a.download = `babelfish-${new Date().toISOString().slice(0,10)}.txt`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 window.addEventListener('pagehide', () => { run?.stream?.getTracks().forEach(t => t.stop()); run?.socket?.close(); });
 fetch('/api/status').then(r => r.json()).then(data => {
-  configured = data.configured; Object.assign(server, data);
+  configured = data.configured; Object.assign(server, data); $('session-mode').hidden = data.provider !== 'local';
   if (data.provider === 'local') { $('privacy').textContent = 'Local mode: speech recognition and translation run on this computer. Nothing is sent online, and nothing is saved unless you choose Save text.'; $('session-note').textContent = 'Local models · nothing leaves this computer.'; }
   if (!configured) $('session-note').textContent = 'Try the demo. Add an API key to enable live captions.'; }).catch(() => notice('The app server is unavailable. Reload once it is running.'));
 microphones().catch(() => {});

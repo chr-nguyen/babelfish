@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanCaption, SpeechGate, orderedItems } from '../public/core.js';
-import { translationRequest, validateInput, parseTranslation } from '../lib/translation.js';
+import { cleanCaption, presentationClause, SpeechGate, orderedItems } from '../public/core.js';
+import { localTranslationRequest, translationRequest, validateInput, parseTranslation } from '../lib/translation.js';
 test('cleaning removes fillers but preserves meaningful Japanese responses', () => {
   assert.equal(cleanCaption('Um, I think, uh, we should go.'), 'I think, we should go.');
   assert.equal(cleanCaption('えー、明日です。'), '明日です。');
@@ -48,4 +48,34 @@ test('local translation targets the other language and never passes target-langu
   assert.equal(body.chat_template_kwargs.enable_thinking, false);
   assert.deepEqual(parseLocalTranslation({ choices: [{ message: { content: ' It ends Friday. ' } }] }, { text: '金曜日' }, 'ja'), { source: 'ja', ja: '金曜日', en: 'It ends Friday.' });
   assert.throws(() => parseLocalTranslation({ choices: [] }, { text: 'x' }, 'en'));
+});
+
+test('presentation fixes direction and includes only whole matching glossary terms', () => {
+  const { source, body } = localTranslationRequest({
+    presentation: true, text: 'We need 東京 BIM by Friday. "Please confirm."', context: ['Previous sentence'], clean: true
+  }, { BIM: 'ビム', BI: 'unrelated', friday: '金曜' });
+  assert.equal(source, 'en');
+  const user = body.messages[1].content;
+  assert.match(user, /ビム/);
+  assert.match(user, /金曜/);
+  assert.doesNotMatch(user, /unrelated|Previous sentence|金曜日|月曜日/);
+  assert.equal(JSON.parse(user.split('English speech: ')[1]), 'We need 東京 BIM by Friday. "Please confirm."');
+  const defaults = localTranslationRequest({ presentation: true, text: 'Friday and Saturday', clean: false });
+  assert.match(defaults.body.messages[1].content, /金曜日.*土曜日/);
+});
+
+test('presentation waits for more speech at abbreviations and meaning-changing connectors', () => {
+  assert.equal(presentationClause('Please send the plans to Dr. Tanaka'), '');
+  assert.equal(presentationClause('The work is at our U.S. headquarters'), '');
+  assert.equal(presentationClause('We have made steady progress so far this week'), '');
+  assert.equal(presentationClause('This is not only the cheapest choice, but also the fastest'), '');
+  assert.equal(presentationClause('Please leave the door open, so that the team can get in'), '');
+  assert.equal(presentationClause('Please leave the door open, so th'), ''); // ASR may send a partial word.
+  assert.equal(presentationClause('Only if the client approves, but the team'), '');
+  assert.equal(presentationClause('Please send the plans to Dr. Tanaka. She will check them'), 'Please send the plans to Dr. Tanaka.');
+  assert.equal(presentationClause('The meeting starts at 9 a.m. Please arrive early'), '');
+  assert.equal(presentationClause('The letter was signed by John F. Kennedy himself'), '');
+  assert.equal(presentationClause('Then the team will use option B. After that we wait'), 'Then the team will use option B.');
+  assert.equal(presentationClause('Most people do not get enough vitamin C. That matters'), 'Most people do not get enough vitamin C.');
+  assert.equal(presentationClause('We finished the first inspection, but the contractor'), 'We finished the first inspection');
 });

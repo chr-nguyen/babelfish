@@ -50,8 +50,11 @@ test('mocked speech and translation update the actual live caption flow', async 
       }
     });
   });
-  await page.goto('/'); await page.locator('#start').click();
+  await page.goto('/');
+  await expect(page.locator('#session-mode')).toBeHidden(); // presentation mode is local-only
+  await page.locator('#start').click();
   await expect(page.locator('#status-text')).toContainText('Listening');
+  await expect(page.locator('#stage-label')).toHaveText('LIVE CONVERSATION');
   await expect(page.locator('#ja-caption')).toHaveText('また明日。');
   await expect(page.locator('#en-state')).toHaveText('Original · complete');
   await page.screenshot({ path: 'test-results/desktop.png', fullPage: true });
@@ -134,4 +137,51 @@ test('fullscreen stage shows original above translation as a scrolling, dimming 
   await page.screenshot({ path: 'test-results/stage.png' });
   await page.keyboard.press('Escape'); await expect(stage).toBeHidden();
   expect(errors).toEqual([]);
+});
+
+test('local presentation translates a clause once and replaces it with the final caption', async ({ page, context }) => {
+  await context.grantPermissions(['microphone']);
+  await page.route('/api/status', route => route.fulfill({ json: {
+    provider: 'local', configured: true, liveTranslation: false, continuous: true, sampleRate: 16000
+  } }));
+  const texts = [];
+  let completeDraft, completeFinal;
+  const draft = new Promise(resolve => { completeDraft = resolve; });
+  const finished = new Promise(resolve => { completeFinal = resolve; });
+  await page.route('/api/translate', async route => {
+    const input = route.request().postDataJSON();
+    expect(input.presentation).toBe(true);
+    expect(input.context).toEqual([]);
+    texts.push(input.text);
+    const ja = await (texts.length === 1 ? draft : finished);
+    await route.fulfill({ json: { en: input.text, ja, source: 'en' } });
+  });
+  let speech;
+  await page.routeWebSocket('**/api/listen/presentation', socket => {
+    speech = event => socket.send(JSON.stringify({ id: 'one', ...event }));
+    speech({ type: 'ready' });
+  });
+  await page.goto('/');
+  await expect(page.locator('#direction')).toBeVisible();
+  await expect(page.locator('#direction')).toHaveValue('presentation');
+  await page.locator('#start').click();
+  await expect(page.locator('#status-text')).toContainText('English → 日本語');
+  await expect(page.locator('#stage-label')).toHaveText('LIVE PRESENTATION');
+  await expect(page.locator('#direction')).toBeDisabled();
+  const first = 'We finished the first inspection';
+  speech({ type: 'partial', delta: first + ' but the' });
+  await expect.poll(() => texts.length).toBe(1);
+  speech({ type: 'partial', delta: ' contractor' });
+  await expect(page.locator('#en-caption')).toHaveText(first + ' but the contractor');
+  completeDraft('暫定訳');
+  await expect(page.locator('#ja-caption')).toHaveText('暫定訳');
+  await expect(page.locator('#ja-state')).toHaveText('Translation · live');
+  const final = first + ' but the contractor requested another.';
+  speech({ type: 'final', text: final });
+  await expect(page.locator('#history')).toContainText('Translating…');
+  await expect(page.locator('#history')).not.toContainText('暫定訳');
+  completeFinal('確定訳');
+  await expect(page.locator('#ja-caption')).toHaveText('確定訳');
+  await expect(page.locator('#history')).toContainText('確定訳');
+  expect(texts).toEqual([first, final]);
 });

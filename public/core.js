@@ -11,6 +11,31 @@ export function languageOf(text) {
   const ja = (text.match(/[\u3040-\u30ff\u3400-\u9fff]/gu) || []).length;
   return ja > 0.3 * Math.max(1, text.replace(/\s/g, '').length) ? 'ja' : 'en';
 }
+// A period after a title or dotted abbreviation ("Dr.", "U.S.", "a.m.") is not a sentence end.
+// A lone letter after a capitalized word is treated as an initial ("John F."), but after a
+// lowercase word it ends the sentence ("option B.", "vitamin C.").
+function abbreviationEnd(clause) {
+  if (/\b(?:mr|mrs|ms|dr|prof|sr|jr|st|inc|ltd|co|corp|vs|etc)\.$/i.test(clause)) return true;
+  if (/\b[a-z]\.[a-z]\.$/i.test(clause)) return true;
+  return /(?:^|\s)[a-z]\.$/i.test(clause) && !/\b[a-z][a-z'-]*\s+[A-Za-z]\.$/.test(clause);
+}
+// Wait for following speech so punctuation within a number or name is not an endpoint.
+export function presentationClause(text) {
+  const boundaries = /([.!?;])\s+(?=[A-Za-z])|,?\s+but\s+(?=[A-Za-z])|,\s+and then\s+(?=[A-Za-z])|,\s+so\s+(?=(?:i|you|we|they|he|she|it|the|this)\b)/gi;
+  for (const match of text.matchAll(boundaries)) {
+    const clause = text.slice(0, match.index + (match[1] ? 1 : 0)).trim();
+    if (clause.length < 20 || clause.split(/\s+/).length < 5) continue;
+    if (/^(?:(?:only|even)\s+if|if|unless|although|because|when|while|until)\b/i.test(clause)) continue;
+    if (match[1] === '.' && abbreviationEnd(clause)) continue;
+    if (!match[1]) {
+      // Correlative and exceptive "but" clauses can reverse or narrow the first part.
+      if (/\b(?:not (?:only|just|merely|simply)|(?:all|any|every|no)(?:one|body|thing)|all|no one)\b/i.test(clause)) continue;
+      if (!match[0].startsWith(',') && !/^(?:i|you|we|they|he|she|it|the|a|an|this|that)\b/i.test(text.slice(match.index + match[0].length))) continue;
+    }
+    return clause;
+  }
+  return '';
+}
 export function orderedItems(items) {
   const byId = new Map(items.map(x => [x.id, x]));
   const result = [], visiting = new Set(), visited = new Set();
