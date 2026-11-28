@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run Babelfish fully on this machine: NeMo-Speech (Nemotron streaming ASR) on :8090,
-# llama-server (Qwen3.5-2B, or 4B on Apple Silicon) on :8091, then the app on :3000. Models come from
+# llama-server (Qwen3.5-2B, or 4B/9B on Apple Silicon) on :8091, then the app on :3000. Models come from
 # benchmarks/fetch_local.sh. Ctrl+C stops everything this script started.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; B="$ROOT/.benchmark"
@@ -16,8 +16,19 @@ if ! up http://127.0.0.1:8090/; then
 fi
 if ! up http://127.0.0.1:8091/health; then
   model="$B/downloads/Qwen3.5-2B-Q4_K_M.gguf"
-  if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 && -f "$B/downloads/Qwen3.5-4B-Q4_K_M.gguf" ]]; then
-    model="$B/downloads/Qwen3.5-4B-Q4_K_M.gguf"
+  if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]]; then
+    # 9B needs about 6 GB on top of speech recognition, the browser and the OS: 16 GB Macs only.
+    candidates=(Qwen3.5-4B-Q4_K_M.gguf)
+    if (( $(sysctl -n hw.memsize) >= 16 * 1024 ** 3 )); then candidates=(Qwen3.5-9B-Q4_K_M.gguf "${candidates[@]}")
+    elif [[ -f "$B/downloads/Qwen3.5-9B-Q4_K_M.gguf" && -z "${BABELFISH_MODEL:-}" ]]; then
+      echo "Skipping Qwen3.5-9B: this Mac has under 16 GB of memory. Set BABELFISH_MODEL to use it anyway."
+    fi
+    for name in "${candidates[@]}"; do
+      if [[ -f "$B/downloads/$name" ]]; then
+        model="$B/downloads/$name"
+        break
+      fi
+    done
   fi
   model="${BABELFISH_MODEL:-$model}"
   [[ -f "$model" ]] || { echo "Translation model missing: $model"; exit 1; }
@@ -28,7 +39,11 @@ if ! up http://127.0.0.1:8091/health; then
   threads="${BABELFISH_THREADS:-$threads}"
   echo "Starting translation with $(basename "$model"), $threads threads…"
   "$LLAMA" -m "$model" --host 127.0.0.1 --port 8091 -c 4096 -t "$threads" --no-webui > "$B/llama.log" 2>&1 & pids+=($!)
+else
+  # A reused server may have a different model from the requested GGUF.
+  model=$(curl -fsS --max-time 2 http://127.0.0.1:8091/v1/models |
+    node -e 'const fs = require("node:fs"); process.stdout.write(JSON.parse(fs.readFileSync(0, "utf8")).data[0].id)' 2>/dev/null) || model=""
 fi
 for i in $(seq 180); do up http://127.0.0.1:8090/ && curl -sf http://127.0.0.1:8091/health >/dev/null && break; sleep 1; done
 curl -sf http://127.0.0.1:8091/health >/dev/null || { echo "Model servers did not start; see .benchmark/*.log"; exit 1; }
-BABELFISH_PROVIDER=local node "$ROOT/server.js"
+BABELFISH_MODEL="$model" BABELFISH_PROVIDER=local node "$ROOT/server.js"

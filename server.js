@@ -46,7 +46,7 @@ export const server = http.createServer(async (req, res) => {
       let input; try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return json(res, 400, { error: 'Invalid caption request.' }); }
       if (!validateInput(input)) return json(res, 400, { error: 'Invalid caption request.' });
       if (local) {
-        const { source, body } = localTranslationRequest(input, glossary);
+        const { source, body } = localTranslationRequest(input, glossary, process.env.BABELFISH_MODEL);
         const response = await fetch(`${llmUrl}/v1/chat/completions`, { method: 'POST', signal: abort.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
         if (!response.ok) return json(res, 502, { error: `Local translator returned ${response.status}. Is llama-server running?` });
         return json(res, 200, parseLocalTranslation(await response.json(), input, source));

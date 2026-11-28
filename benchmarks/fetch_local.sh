@@ -29,6 +29,13 @@ unpack() { # archive dir — each archive into its own fresh directory
 }
 
 HF=https://huggingface.co
+record_sums() { (cd "$DL" && "${SHA[@]}" *.gguf *.tar.gz > SHA256SUMS.local); }
+if [[ "${1:-}" == --quality-model ]]; then
+  fetch "$HF/unsloth/Qwen3.5-9B-GGUF/resolve/9f870da1e1c96da710c13926d36c6946bb7ebb38/Qwen3.5-9B-Q4_K_M.gguf" \
+    03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8 Qwen3.5-9B-Q4_K_M.gguf
+  record_sums
+  exit 0
+fi
 # Speech: same model revision and checksum as Adel's LiveTranslate manifest.
 fetch "$HF/nvidia/nemotron-3.5-asr-streaming-0.6b/resolve/1c8deaecc64b91f034d73e08dd8b64625eb3395d/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf" \
   a5c435f294eea8f88ce68dd27b8c3bfea7f777cb2fbba04fcd30eaa555f429ae nemotron-3.5-asr-streaming-0.6b.q8_0.gguf
@@ -37,7 +44,7 @@ fetch "$HF/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38a
   bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517 Qwen3.5-0.8B-Q4_K_M.gguf
 fetch "$HF/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf" \
   aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223 Qwen3.5-2B-Q4_K_M.gguf
-# Apple Silicon has the memory bandwidth for the 4B model, which start-local.sh prefers there.
+# Apple Silicon has the memory bandwidth for the 4B model, used for the standard installation.
 if [[ "$(uname -s)" == Darwin ]]; then
   fetch "$HF/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf" \
     00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4 Qwen3.5-4B-Q4_K_M.gguf
@@ -58,5 +65,5 @@ done
 unpack nemo-speech-cpu.tar.gz nemo-speech
 unpack "llama-b12180-bin-${LLAMA_VARIANTS%% *}.tar.gz" llama-cpu
 [[ "$LLAMA_VARIANTS" == *vulkan* ]] && unpack llama-b12180-bin-ubuntu-vulkan-x64.tar.gz llama-vulkan
-(cd "$DL" && "${SHA[@]}" *.gguf *.tar.gz > SHA256SUMS.local)
+record_sums
 echo "done"

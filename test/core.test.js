@@ -79,3 +79,26 @@ test('presentation waits for more speech at abbreviations and meaning-changing c
   assert.equal(presentationClause('Most people do not get enough vitamin C. That matters'), 'Most people do not get enough vitamin C.');
   assert.equal(presentationClause('We finished the first inspection, but the contractor'), 'We finished the first inspection');
 });
+
+test('Japanese output drops spaces around digits and Latin words, any 9B quantization gets the interpreter prompt', async () => {
+  const { parseLocalTranslation, tidyJapanese, usesInterpreterPrompt } = await import('../lib/translation.js');
+  const reply = content => ({ choices: [{ message: { content } }] });
+  assert.equal(parseLocalTranslation(reply('予算は前年比 5.5% 増の 1 万 5,000 ドルです。'), { text: 'x' }, 'en').ja, '予算は前年比5.5%増の1万5,000ドルです。');
+  assert.equal(tidyJapanese('会議は 11 月 28 日、 Dr. Smith と 「BIM モデル」 を確認'), '会議は11月28日、Dr. Smithと「BIMモデル」を確認');
+  // English output from Japanese speech is left alone.
+  assert.equal(parseLocalTranslation(reply('Meet at 3 PM.'), { text: '三時に' }, 'ja').en, 'Meet at 3 PM.');
+  assert.ok(usesInterpreterPrompt('/m/Qwen3.5-9B-Q5_K_M.gguf'));
+  assert.ok(!usesInterpreterPrompt('Qwen3.5-4B-Q4_K_M.gguf'));
+  assert.ok(!usesInterpreterPrompt(undefined));
+});
+
+test('9B presentation uses Japanese interpreter instructions and respects caption cleaning', () => {
+  const model = '/models/Qwen3.5-9B-Q4_K_M.gguf';
+  const input = { text: 'We can wait.', context: [], clean: false, presentation: true };
+  const system = (request, selected) => localTranslationRequest(request, {}, selected).body.messages[0].content;
+  assert.match(system(input, model), /英日会議通訳者/);
+  assert.doesNotMatch(system(input, model), /言いよどみ/);
+  assert.match(system({ ...input, clean: true }, model), /言いよどみ/);
+  assert.doesNotMatch(system(input, 'Qwen3.5-4B-Q4_K_M.gguf'), /英日会議通訳者/);
+  assert.doesNotMatch(system({ ...input, presentation: false }, model), /英日会議通訳者/);
+});

@@ -7,7 +7,7 @@ It runs **entirely on this computer**: speech recognition and translation are lo
 | Stage | Model | Runtime |
 |---|---|---|
 | Speech recognition | Nemotron 3.5 ASR streaming 0.6B (q8_0, 0.74 GB) | NeMo-Speech.cpp 0.3.0, CPU |
-| Translation | Qwen3.5-4B Instruct (Q4_K_M, 2.7 GB) on Apple Silicon; Qwen3.5-2B (Q4_K_M, 1.3 GB) on Linux | llama.cpp `llama-server` b12180 (Metal on macOS, CPU on Linux) |
+| Translation | Qwen3.5-4B (standard) or optional Qwen3.5-9B on Apple Silicon; Qwen3.5-2B (Q4_K_M, 1.3 GB) on Linux | llama.cpp `llama-server` b12180 (Metal on macOS, CPU on Linux) |
 
 An optional OpenAI cloud mode also exists in the code, but it has never been run with a real API key (see [Optional: OpenAI cloud mode](#optional-openai-cloud-mode-untested)).
 
@@ -31,11 +31,13 @@ npm run local               # then open http://localhost:3000
 
 Startup takes about 10–30 seconds. Logs are in `.benchmark/nemo.log` and `.benchmark/llama.log`. If something is already listening on port 8090 or 8091, the script reuses it instead of starting a new one. So stop any running local stack before changing the model or thread settings.
 
+For higher-quality English → Japanese captions on a 16 GB Apple Silicon Mac, the optional Qwen3.5-9B download adds 5.68 GB. After the standard setup, run `benchmarks/fetch_local.sh --quality-model`. On the next fresh `npm run local`, the launcher selects 9B automatically on Macs with 16 GB or more of memory; on smaller Macs it stays on 4B unless `BABELFISH_MODEL` points to 9B. To select the faster 4B model, launch with `BABELFISH_MODEL="$PWD/.benchmark/downloads/Qwen3.5-4B-Q4_K_M.gguf" npm run local`.
+
 Launcher settings, all optional:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `BABELFISH_MODEL` | 4B on Apple Silicon if downloaded, else 2B | Path to any GGUF translation model |
+| `BABELFISH_MODEL` | Apple Silicon: 9B if installed and the Mac has 16 GB+, else 4B. Linux: 2B | Path to any GGUF translation model |
 | `BABELFISH_THREADS` | Performance-core count on macOS (e.g. 4 on an M4), 4 on Linux | llama-server CPU threads |
 | `BABELFISH_GLOSSARY` | none | JSON file of English → Japanese terms for presentation mode (see below) |
 | `PORT` | 3000 | App port |
@@ -52,7 +54,7 @@ In local mode, choose a **Caption mode** before starting the microphone. It is l
 
 **Presentation · EN → JA** (default): for one English speaker with a Japanese audience.
 - Speech recognition is set to English only, and finished lines without any Latin letters or digits are dropped as noise.
-- Each sentence is translated on its own, with no earlier lines as context. The prompt asks for digits in quantities and dates (15,000ドル, 11月28日) and preserves names, negation, conditions and uncertainty.
+- Each sentence is translated on its own, with no earlier lines as context. The 9B prompt requests natural, polite spoken Japanese and emphasizes the order of actions and conditions. The 9B prompt is used for any Qwen3.5-9B GGUF, whatever its quantization. The standard prompt requests digits for quantities and dates. Both ask the translator to preserve names, negation, conditions and uncertainty. Spaces that models add around numbers and English words in Japanese output ("11 月 28 日") are removed.
 - **Early preview:** while a long sentence is still being spoken, the app can show one provisional Japanese translation of its first clause. It waits for a safe boundary, such as a sentence end or ", but the …". It does not stop at abbreviations (Dr., U.S., a.m.), at initials (John F.), or after a clause that the rest of the sentence could change ("if …", "not only … but"). A preview is only sent when the translator is idle, so it never delays a finished sentence.
 - When the sentence ends, the full sentence is translated and replaces the preview. History and **Save text** only ever contain final translations.
 - **Glossary:** weekday names have built-in translations. Add your own with `BABELFISH_GLOSSARY` pointing to a JSON object, for example `{"partition wall": "間仕切り壁", "BIM": "BIM"}`. Only terms that appear as whole words in the sentence are added to the prompt (case-insensitive). The server refuses to start if the file isn't a JSON object of strings.
@@ -75,7 +77,7 @@ The live caption area marks text that may still change with a dashed underline. 
 
 ### Fullscreen view
 
-The original language fills the top half and the translation the bottom half. Each half is a scrolling history: a new sentence glides everything up, the previous line is shown lighter, and older lines dim further and fade out at the top. A translation that arrives late still fills in the right line, even after that line has scrolled up. The control bar and cursor hide after 3 seconds without mouse movement. **Esc** exits. With reduced motion enabled in the OS, lines fade instead of sliding.
+The original language is on top and the translation below. The translation area is sized to show a four-line Japanese sentence in full, with the previous line faded above it. It scales with **Text size**, is capped at 58% of the screen height (about half the screen on phones), and the original gets the rest. Each area is a scrolling history: a new sentence glides everything up, the previous line is shown lighter, and older lines dim further and fade out at the top. A translation that arrives late still fills in the right line, even after that line has scrolled up. The control bar and cursor hide after 3 seconds without mouse movement. **Esc** exits. With reduced motion enabled in the OS, lines fade instead of sliding.
 
 ## How it works
 
@@ -96,7 +98,7 @@ microphone → AudioWorklet (PCM16, 100 ms frames) → WebSocket /api/listen[/pr
 
 | Setting | Value | Set in |
 |---|---|---|
-| Model | Qwen3.5-4B Q4_K_M on Apple Silicon when downloaded, otherwise Qwen3.5-2B Q4_K_M | `scripts/start-local.sh`, `BABELFISH_MODEL` |
+| Model | Qwen3.5 Q4_K_M, with optional 9B on Apple Silicon, then 4B, then 2B | `scripts/start-local.sh`, `BABELFISH_MODEL` |
 | Context window | **4,096 tokens**, shared by llama-server's default 4 parallel slots | `-c 4096` in `scripts/start-local.sh` |
 | Max output per translation | **200 tokens** (a safety cap) | `max_tokens` in `lib/translation.js` |
 | Context passed | Presentation: none. Conversation: up to 2 earlier lines in the same language | `localTranslationRequest` in `lib/translation.js` |
@@ -127,7 +129,7 @@ These numbers are for **conversation mode with the 2B model on Linux**, measured
 | Sentence → translation | ~1.6 s | ~3.7 s |
 | **Speech ends → translated caption** | **~3 s** | **~7 s** |
 
-Apple Silicon and the 4B model have not been benchmarked yet.
+On a 16 GB M4, twelve English presentation excerpts took a median of 0.81 s to translate with 4B and 1.47 s with 9B after warm-up. These timings start with a completed English transcript. In a synthetic speech replay, the 9B setup preserved the condition in “a two-week slip unless the sample comes in by Wednesday.” The 4B setup reversed it. The comparison covered one voice and a small set of meeting excerpts.
 
 Things that did not help on the Intel laptop: 8 threads (slower than 4), the integrated GPU via Vulkan (2.5× slower), speculative decoding with a 0.8B draft model (2.7× slower), and Qwen3.5-0.8B (fast but drops negation and numbers).
 
