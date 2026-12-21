@@ -8,3 +8,5 @@ test-results/
 # Local benchmark runtimes and downloaded models
 .benchmark/
 __pycache__/
+
+/Babelfish.app/

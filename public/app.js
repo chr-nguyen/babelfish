@@ -1,3 +1,4 @@
+import { beginCall, addTurn, endCall, clearCall, captionPriority, setTrack, checkLevel } from './phone.js';
 import { presentationClause, cleanCaption, languageOf, orderedItems, SpeechGate } from './core.js';
 const $ = id => document.getElementById(id);
 const items = new Map();
@@ -7,6 +8,15 @@ function status(text) { $('status-text').textContent = text; if (stageOpen()) st
 function notice(text = '') { $('notice').textContent = text; $('notice').hidden = !text; }
 function elapsed() { const seconds = Math.floor((Date.now() - started) / 1000); return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`; }
 function startClock() { started = Date.now(); $('timer').textContent = '00:00'; clearInterval(clockTimer); clockTimer = setInterval(() => $('timer').textContent = elapsed(), 1000); }
+function phoneSelected() { return server.provider === 'local' && $('direction').value === 'phone'; }
+function updateDirection() {
+  document.body.classList.toggle('phone', phoneSelected());
+  $('phone-tip').hidden = !phoneSelected() || mode !== 'idle';
+  $('call-tools').hidden = $('assistant').hidden = !phoneSelected();
+  $('topic').disabled = mode !== 'idle';
+  $('demo').textContent = phoneSelected() ? 'Try a sample call ↗' : 'Try a sample conversation ↗';
+}
+$('direction').onchange = updateDirection;
 function setMode(next) {
   mode = next;
   document.body.classList.toggle('listening', ['live','demo'].includes(mode));
@@ -16,7 +26,8 @@ function setMode(next) {
   $('direction').disabled = mode !== 'idle';
   $('microphone').disabled = mode !== 'idle';
   $('demo').disabled = ['connecting','live','finishing'].includes(mode);
-  $('demo').textContent = mode === 'demo' ? '■ Stop sample' : 'Try a sample conversation ↗';
+  updateDirection();
+  if (mode === 'demo') $('demo').textContent = '■ Stop sample';
   $('clear').disabled = !items.size || mode !== 'idle';
   if (stageOpen()) stageStatus();
 }
@@ -27,7 +38,7 @@ function itemFor(id) {
 function sorted() { return orderedItems([...items.values()]); }
 function sourceText(item) { return cleanCaption(item.raw, settings.clean); }
 function recordedTranslation(item, lang) {
-  return item.presentation && item.shownRevision !== item.revision ? '' : item[lang];
+  return (item.presentation || item.phone) && item.shownRevision !== item.revision ? '' : item[lang];
 }
 function showCurrent() {
   const item = sorted().filter(i => sourceText(i) || i.en || i.ja).at(-1);
@@ -137,7 +148,8 @@ function resetStage() {
   stageId = null;
   for (const [half, reel] of Object.entries(reels)) {
     const hint = document.createElement('p'); hint.className = 'stage-line hint';
-    hint.textContent = half === 'original' ? 'Captions appear here as people speak.' : '翻訳はここに表示されます。';
+    const english = phoneSelected() ? half === 'translation' : half === 'original';
+    hint.textContent = english ? 'Captions appear here as people speak.' : '字幕はここに表示されます。';
     reel.replaceChildren(hint);
   }
   $('stage-original-lang').textContent = $('stage-translation-lang').textContent = '';
@@ -162,6 +174,7 @@ async function translate(item, attempt = 0, draft = null) {
   clearTimeout(item.timer); item.timer = null;
   const text = draft ?? sourceText(item); if (!text) { item.pending = false; refresh(); return; }
   if (item.busy) { item.dirty = true; return; }
+  if (item.phone) captionPriority();
   const revision = item.revision, generation = epoch;
   item.busy = true; item.dirty = false; item.pending = true; item.error = '';
   const controller = new AbortController(); item.controller = controller;
@@ -171,9 +184,9 @@ async function translate(item, attempt = 0, draft = null) {
     let context = [];
     if (!item.presentation) {
       const list = sorted(), index = list.indexOf(item);
-      context = list.slice(Math.max(0, index - 6), index).map(i => sourceText(i).slice(0,3000));
+      context = list.slice(Math.max(0, index - 6), index).filter(i => i.call === item.call).map(i => sourceText(i).slice(0,3000));
     }
-    const response = await fetch('/api/translate', { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: text.slice(-3000), presentation: item.presentation, context, clean: settings.clean }) });
+    const response = await fetch('/api/translate', { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: text.slice(-3000), presentation: item.presentation, phone: item.phone, context, clean: settings.clean }) });
     const result = await response.json();
     if (generation !== epoch) return;
     // Server busy: back off and retry final phrases instead of asking the user to.
@@ -181,7 +194,7 @@ async function translate(item, attempt = 0, draft = null) {
     if (!response.ok) throw new Error(result.error || 'Translation unavailable.');
     // Show the newest translation received so far, even for an older revision of a
     // live phrase; an older response never replaces a newer one already shown.
-    if ((!draft || !item.final) && revision > (item.shownRevision ?? -1)) { item.en = result.en; item.ja = result.ja; item.source = result.source; item.shownRevision = revision; }
+    if ((!draft || !item.final) && revision > (item.shownRevision ?? -1)) { item.en = result.en; item.ja = result.ja; item.source = result.source; item.shownRevision = revision; if (draft && item.phone) item.previewText = draft; }
     if (revision === item.revision || (draft && !item.final)) item.pending = false;
   } catch (error) {
     // Live-phrase failures are silent: the final phrase is translated anyway.
@@ -200,9 +213,17 @@ async function translate(item, attempt = 0, draft = null) {
   }
 }
 function queueTranslation(item) {
-  if (item.presentation && !item.final) {
+  if (item.final && item.previewText && item.previewText === sourceText(item)) {
+    // An unchanged phone preview is already the complete translation.
+    item.shownRevision = item.revision;
+    item.pending = false;
+    return;
+  }
+  if ((item.presentation || item.phone) && !item.final) {
     if (item.drafted) return;
-    const clause = presentationClause(sourceText(item));
+    // Japanese negation often comes last. Preview only a complete sentence.
+    const text = sourceText(item);
+    const clause = item.phone ? text.match(/^.+?[。！？!?]/u)?.[0] : presentationClause(text);
     if (clause && ![...items.values()].some(other => other.busy || (other.final && other.pending))) {
       item.drafted = true;
       translate(item, 0, clause);
@@ -231,6 +252,7 @@ async function releaseAudio(session) {
 }
 async function endSession(message = 'Session paused') {
   const session = run; run = null;
+  if (session?.phone) { setTrack(null); endCall(session.prefix); }
   clearTimeout(session?.finishTimer); clearTimeout(session?.connectTimer);
   await releaseAudio(session); session?.socket?.close();
   clearInterval(clockTimer); setMode('idle'); status(message);
@@ -242,12 +264,14 @@ function onSpeech(event, session) {
     const item = itemFor(session.prefix + event.id);
     item.presentation = session.presentation;
     if (item.presentation) item.source = 'en';
+    if (session.phone) { item.phone = true; item.call = session.prefix; item.source = 'ja'; }
     item.raw = event.type === 'final' ? event.text : item.raw + (event.delta || '');
     // Keep the previous translation visible (marked provisional) until a newer one arrives.
     item.revision++; item.final = event.type === 'final'; item.error = '';
-    if (item.final && item.presentation && !sourceText(item)) { item.controller?.abort(); item.en = ''; item.ja = ''; }
+    if (item.final && (item.presentation || item.phone) && !sourceText(item)) { item.controller?.abort(); item.en = ''; item.ja = ''; }
     if (item.final) session.pendingTurns = Math.max(0, session.pendingTurns - 1);
     queueTranslation(item);
+    if (item.phone && item.final) addTurn(item.call, sourceText(item));
     showCurrent();
     if (item.final) renderHistory();
   }
@@ -263,8 +287,9 @@ async function startListening() {
   if (!navigator.mediaDevices?.getUserMedia) { notice('Microphone access requires localhost or HTTPS and a supported browser.'); return; }
   for (const [id] of items) if (id.startsWith('demo-')) items.delete(id);
   renderHistory();
-  notice(); setMode('connecting'); status('Connecting microphone');
-  const session = { presentation: server.provider === 'local' && $('direction').value === 'presentation', prefix: crypto.randomUUID(), gate: new SpeechGate(), pendingTurns: 0 }; run = session;
+  notice(); setMode('connecting');
+  if (phoneSelected()) $('start').blur(); status('Connecting microphone');
+  const session = { phone: phoneSelected(), presentation: server.provider === 'local' && $('direction').value === 'presentation', prefix: crypto.randomUUID(), gate: new SpeechGate(), pendingTurns: 0 }; run = session;
   try {
     session.stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: $('microphone').value ? { exact: $('microphone').value } : undefined, echoCancellation: !server.continuous, noiseSuppression: !server.continuous, autoGainControl: !server.continuous, channelCount: 1 } });
     if (run !== session) { await releaseAudio(session); return; }
@@ -277,12 +302,17 @@ async function startListening() {
     session.node = new AudioWorkletNode(session.context,'pcm-capture',{ processorOptions: { rate: server.sampleRate } });
     const mute = session.context.createGain(); mute.gain.value = 0;
     session.context.createMediaStreamSource(session.stream).connect(session.node); session.node.connect(mute).connect(session.context.destination);
-    session.socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/listen${session.presentation ? "/presentation" : ""}`);
+    session.socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/listen${session.phone ? "/phone" : session.presentation ? "/presentation" : ""}`);
     session.connectTimer = setTimeout(() => { if (mode === 'connecting' && run === session) { notice('Speech service did not become ready. Check your API configuration.'); endSession('Connection timed out'); } }, 20000);
     session.socket.onmessage = message => {
       let event; try { event = JSON.parse(message.data); } catch { return; }
       if (run !== session) return;
-      if (event.type === 'ready') { clearTimeout(session.connectTimer); setMode('live'); startClock(); status(session.presentation ? 'Listening · English → 日本語' : 'Listening · English ↔ 日本語'); $('stage-label').textContent = session.presentation ? 'LIVE PRESENTATION' : 'LIVE CONVERSATION'; }
+      if (event.type === 'ready') {
+        if (session.phone) {
+          beginCall(session.prefix, () => [...items.values()].some(i => i.call === session.prefix && (i.pending || i.busy)));
+          setTrack(session.stream.getAudioTracks()[0]);
+        }
+        clearTimeout(session.connectTimer); setMode('live'); startClock(); status(session.phone ? 'Listening · 日本語 → English' : session.presentation ? 'Listening · English → 日本語' : 'Listening · English ↔ 日本語'); $('stage-label').textContent = session.phone ? 'LIVE PHONE CALL' : session.presentation ? 'LIVE PRESENTATION' : 'LIVE CONVERSATION'; }
       onSpeech(event, session);
     };
     session.socket.onclose = () => { if (run === session) { notice('Speech connection closed. Start listening to reconnect.'); endSession('Disconnected'); } };
@@ -291,6 +321,7 @@ async function startListening() {
       if (mode !== 'live' || session.socket.readyState !== 1) return;
       if (session.socket.bufferedAmount > 240000) { notice('Audio connection is too slow. Please reconnect.'); endSession('Connection too slow'); return; }
       // Local streaming ASR does its own endpointing and needs the silences too.
+      if (session.phone) checkLevel(message.data);
       if (server.continuous) { session.socket.send(message.data); return; }
       const pcm = new Int16Array(message.data); let energy = 0;
       for (const sample of pcm) energy += (sample / 32768) ** 2;
@@ -303,6 +334,7 @@ async function startListening() {
 }
 async function stopListening() {
   const session = run; if (!session) return;
+  if (session.phone) setTrack(null);
   setMode('finishing'); status('Finishing the last phrase');
   await releaseAudio(session);
   if (session.socket?.readyState !== 1) { await endSession(); return; }
@@ -315,22 +347,29 @@ const samples = [
   { source: 'ja', en: 'Sounds good. There’s a nice café just around the corner.', ja: 'いいですね。すぐそこの角に、いいカフェがありますよ。' },
   { source: 'en', en: 'Perfect. We can talk about the rest on the way.', ja: 'いいですね。続きは歩きながら話しましょう。' }
 ];
-function stopDemo() { clearTimeout(demoTimer); clearInterval(clockTimer); setMode('idle'); status('Sample finished'); }
+const phoneSamples = [
+  { source: 'ja', ja: 'もしもし、さくら歯科の田中です。', en: 'Hello, this is Tanaka from Sakura Dental Clinic.' },
+  { source: 'ja', ja: '明日のご予約は午後３時でよろしいですか？', en: 'Does 3 PM tomorrow still work for your appointment?' },
+  { source: 'ja', ja: '変更の場合は、今日の５時までにお電話ください。', en: 'If you need to reschedule, please call by 5 PM today.' }
+];
+function stopDemo() { if (phoneSelected()) endCall('demo'); clearTimeout(demoTimer); clearInterval(clockTimer); setMode('idle'); status('Sample finished'); }
 function demo() {
   if (mode === 'demo') { stopDemo(); return; }
+  if (phoneSelected()) beginCall('demo', () => false, true);
+  const lines = phoneSelected() ? phoneSamples : samples;
   notice('Sample conversation — prerecorded text, not live speech recognition. Your microphone is off.');
-  setMode('demo'); startClock(); status('Sample · microphone off'); $('stage-label').textContent = 'SAMPLE CONVERSATION';
+  setMode('demo'); startClock(); status('Sample · microphone off'); $('stage-label').textContent = phoneSelected() ? 'SAMPLE PHONE CALL' : 'SAMPLE CONVERSATION';
   let index = 0;
   function next() {
-    if (index >= samples.length) { stopDemo(); return; }
-    const sample = samples[index++]; const item = itemFor(`demo-${crypto.randomUUID()}`); item.source = sample.source;
+    if (index >= lines.length) { stopDemo(); return; }
+    const sample = lines[index++]; const item = itemFor(`demo-${crypto.randomUUID()}`); item.source = sample.source;
     const characters = [...sample[sample.source]]; let position = 0;
     function tick() {
       if (mode !== 'demo') return;
       position = Math.min(position + 3, characters.length); item.raw = characters.slice(0, position).join('');
       item[sample.source] = item.raw; item.pending = true; showCurrent();
       if (position < characters.length) demoTimer = setTimeout(tick, 75);
-      else demoTimer = setTimeout(() => { Object.assign(item, sample, { final: true, pending: false }); refresh(); demoTimer = setTimeout(next, 2200); }, 450);
+      else demoTimer = setTimeout(() => { Object.assign(item, sample, { final: true, pending: false }); if (phoneSelected()) addTurn('demo', sample.ja); refresh(); demoTimer = setTimeout(next, 2200); }, 450);
     }
     tick();
   }
@@ -352,6 +391,7 @@ document.addEventListener('fullscreenchange', () => { if (!document.fullscreenEl
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && stageOpen()) exitStage(); });
 ['mousemove', 'pointerdown', 'keydown'].forEach(type => $('stage').addEventListener(type, wakeStage));
 $('clear').onclick = () => {
+  clearCall();
   epoch++; for (const item of items.values()) { clearTimeout(item.timer); item.controller?.abort(); }
   items.clear(); renderHistory(); resetStage(); $('clear').disabled = true;
   for (const lang of ['en','ja']) { $(`${lang}-caption`).textContent = lang === 'en' ? 'Ready for your next conversation.' : '次の会話を始めましょう。'; $(`${lang}-caption`).className = 'caption placeholder'; $(`${lang}-state`).textContent = 'Ready'; }
@@ -366,6 +406,8 @@ $('download').onclick = () => {
 window.addEventListener('pagehide', () => { run?.stream?.getTracks().forEach(t => t.stop()); run?.socket?.close(); });
 fetch('/api/status').then(r => r.json()).then(data => {
   configured = data.configured; Object.assign(server, data); $('session-mode').hidden = data.provider !== 'local';
+  if (data.provider === 'local' && location.hash === '#phone') $('direction').value = 'phone';
+  updateDirection();
   if (data.provider === 'local') { $('privacy').textContent = 'Local mode: speech recognition and translation run on this computer. Nothing is sent online, and nothing is saved unless you choose Save text.'; $('session-note').textContent = 'Local models · nothing leaves this computer.'; }
   if (!configured) $('session-note').textContent = 'Try the demo. Add an API key to enable live captions.'; }).catch(() => notice('The app server is unavailable. Reload once it is running.'));
 microphones().catch(() => {});

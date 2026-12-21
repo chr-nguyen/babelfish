@@ -1,3 +1,4 @@
+import { phoneRequest, phoneResult } from './lib/phone.js';
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -31,12 +32,13 @@ export const server = http.createServer(async (req, res) => {
     // Local: no partial translations (one CPU shared with speech), 16 kHz continuous audio.
     ? { configured, provider: 'local', liveTranslation: false, sampleRate: 16000, continuous: true }
     : { configured, provider: 'openai', liveTranslation: true, sampleRate: 24000, continuous: false });
-  if (path === '/api/translate' && req.method === 'POST') {
+  const assistant = local && path === '/api/phone';
+  if ((path === '/api/translate' || assistant) && req.method === 'POST') {
     if (!configured) return json(res, 503, { error: 'Add OPENAI_API_KEY to .env and restart the server to enable live translation.' });
     if (translating >= 4) return json(res, 429, { error: 'Translation is busy. Please retry this caption.' });
     translating++;
     const abort = new AbortController();
-    const timeout = setTimeout(() => abort.abort(), 18000);
+    const timeout = setTimeout(() => abort.abort(), assistant ? 45000 : 18000);
     res.on('close', () => { if (!res.writableEnded) abort.abort(); });
     try {
       // Collect bytes, then decode once: decoding per chunk corrupts multibyte
@@ -44,7 +46,14 @@ export const server = http.createServer(async (req, res) => {
       const chunks = []; let size = 0;
       for await (const chunk of req) { chunks.push(chunk); size += chunk.length; if (size > 80000) { json(res, 413, { error: 'Caption too long.' }); return; } }
       let input; try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return json(res, 400, { error: 'Invalid caption request.' }); }
-      if (!validateInput(input)) return json(res, 400, { error: 'Invalid caption request.' });
+      if (assistant ? !input || typeof input.text !== 'string' || !input.text.trim() || input.text.length > 3000 : !validateInput(input)) return json(res, 400, { error: 'Invalid caption request.' });
+      if (assistant) {
+        const body = phoneRequest(input);
+        if (!body) return json(res, 400, { error: 'Invalid phone request.' });
+        const response = await fetch(`${llmUrl}/v1/chat/completions`, { method: 'POST', signal: abort.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        if (!response.ok) return json(res, 502, { error: 'Phone assistant unavailable.' });
+        return json(res, 200, await phoneResult(input.task, await response.json()));
+      }
       if (local) {
         const { source, body } = localTranslationRequest(input, glossary, process.env.BABELFISH_MODEL);
         const response = await fetch(`${llmUrl}/v1/chat/completions`, { method: 'POST', signal: abort.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -61,7 +70,7 @@ export const server = http.createServer(async (req, res) => {
     finally { translating--; clearTimeout(timeout); }
     return;
   }
-  const files = { '/': 'index.html', '/app.js': 'app.js', '/styles.css': 'styles.css', '/core.js': 'core.js', '/audio-worklet.js': 'audio-worklet.js' };
+  const files = { '/': 'index.html', '/app.js': 'app.js', '/phone.js': 'phone.js', '/styles.css': 'styles.css', '/core.js': 'core.js', '/audio-worklet.js': 'audio-worklet.js' };
   if (req.method !== 'GET' || !files[path]) return json(res, 404, { error: 'Not found.' });
   try {
     const file = files[path];
@@ -71,19 +80,22 @@ export const server = http.createServer(async (req, res) => {
 });
 const wss = new WebSocketServer({ noServer: true, maxPayload: 12000 });
 server.on('upgrade', (req, socket, head) => {
-  if (!sameOrigin(req) || (req.url !== '/api/listen' && !(local && req.url === '/api/listen/presentation')) || !configured || wss.clients.size >= 2) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return; }
+  if (!sameOrigin(req) || (req.url !== '/api/listen' && !(local && ['/api/listen/presentation', '/api/listen/phone'].includes(req.url))) || !configured || wss.clients.size >= 2) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return; }
   wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
 });
-wss.on('connection', (client, req) => local ? localSession(client, req.url === '/api/listen/presentation') : openaiSession(client));
+wss.on('connection', (client, req) => local ? localSession(client, req.url) : openaiSession(client));
 // Local streaming ASR. NeMo-Speech speaks an OpenAI-like realtime protocol, but does its own
 // endpointing on continuous audio and has no item IDs, so turn IDs are assigned here.
-function localSession(client, presentation) {
+function localSession(client, path) {
+  const presentation = path === '/api/listen/presentation';
+  const phone = path === '/api/listen/phone';
+  const language = presentation ? 'en' : phone ? 'ja' : undefined;
   const upstream = new WebSocket(`${asrUrl}/v1/audio/transcriptions/realtime`, { handshakeTimeout: 15000 });
   const send = value => { if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(value)); };
   let ready = false, finished = false, turn = 0, current = null, last = null;
   const open = () => { current = `t${++turn}`; send({ type: 'committed', id: current, previous: last }); };
   const sessionTimeout = setTimeout(() => { send({ type: 'error', message: 'Session reached one hour. Start a new session to continue.' }); client.close(); }, 3600000);
-  upstream.on('open', () => upstream.send(JSON.stringify({ type: 'session.update', session: { sample_rate: 16000, ...(presentation ? { language: 'en' } : {}), automatic_punctuation: true } })));
+  upstream.on('open', () => upstream.send(JSON.stringify({ type: 'session.update', session: { sample_rate: 16000, language, automatic_punctuation: true } })));
   upstream.on('message', raw => {
     let event; try { event = JSON.parse(raw); } catch { return; }
     const type = event.type || '';
@@ -92,7 +104,8 @@ function localSession(client, presentation) {
     else if (type.endsWith('transcription.completed')) {
       const text = (event.transcript || '').trim();
       // Drop lone fragments ("っ", "で") the model emits around language switches.
-      const meaningful = presentation ? /[a-z0-9]/i.test(text) : text.replace(/[\s\p{P}]/gu, '').length >= 2;
+      // A single digit or word can be an entire answer on the phone.
+      const meaningful = phone ? /[\p{L}\p{N}]/u.test(text) : presentation ? /[a-z0-9]/i.test(text) : text.replace(/[\s\p{P}]/gu, '').length >= 2;
       if (!current && !meaningful) return;
       if (!current) open();
       send({ type: 'final', id: current, text: meaningful ? text : '' }); last = current; current = null;

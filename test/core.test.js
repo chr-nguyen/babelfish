@@ -102,3 +102,23 @@ test('9B presentation uses Japanese interpreter instructions and respects captio
   assert.doesNotMatch(system(input, 'Qwen3.5-4B-Q4_K_M.gguf'), /英日会議通訳者/);
   assert.doesNotMatch(system({ ...input, presentation: false }, model), /英日会議通訳者/);
 });
+test('phone calls keep Japanese direction for numeric replies and mixed names', () => {
+  for (const text of ['0', '03-1234-5678です', 'ABC Bank']) {
+    const { source, body } = localTranslationRequest({ phone: true, text, clean: true, context: ['古い発言', '番号は', '03'] });
+    assert.equal(source, 'ja');
+    assert.match(body.messages[0].content, /leading zeros/);
+    assert.equal(body.messages[1].content, 'CONTEXT:\n番号は\n03\n\nTranslate into English.\nCURRENT: ' + text);
+  }
+});
+
+import { phoneRequest, phoneResult } from '../lib/phone.js';
+import { pronunciation } from '../lib/romaji.js';
+test('phone romaji follows the displayed kana, including long vowels, particles and consonants', async () => {
+  assert.equal(await pronunciation('クレジットカードで支払えますか？'), 'Kurejittokaado de shiharaemasu ka?');
+  assert.equal(await pronunciation('私は病院へ行きます。'), 'Watashi wa byooin e ikimasu.');
+  assert.equal(await pronunciation('ちょっと待ってください。'), 'Chotto matte kudasai.');
+  assert.match(await pronunciation('午後四時です。'), /yoji/);
+  const body = { choices: [{ message: { content: JSON.stringify({ en: 'Yes', ja: 'はい', romaji: 'No' }) } }] };
+  assert.equal((await phoneResult('compose', body)).romaji, 'Hai');
+  assert.equal(phoneRequest({task:'compose', topic:'General', text:' '.repeat(10)}), null);
+});

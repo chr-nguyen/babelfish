@@ -65,7 +65,7 @@ test('mocked speech and translation update the actual live caption flow', async 
 test('live translations persist across deltas, resume after idle, and finals retry when busy', async ({ page, context }) => {
   await context.grantPermissions(['microphone']);
   await page.route('/api/status', route => route.fulfill({ json: { configured: true } }));
-  let busyOnce = true;
+  let busyOnce = true, finalize;
   await page.route('/api/translate', async route => {
     const { text } = route.request().postDataJSON();
     await new Promise(r => setTimeout(r, 200));
@@ -78,7 +78,7 @@ test('live translations persist across deltas, resume after idle, and finals ret
     at(400, { type: 'partial', id: 'one', delta: 'See you' });            // translated at ~1.4 s
     at(1500, { type: 'partial', id: 'one', delta: ' tomorrow' });         // arrives mid-request → reschedule
     at(2800, { type: 'partial', id: 'one', delta: ', Tanaka' });          // after an idle gap
-    at(5000, { type: 'final', id: 'one', text: 'See you tomorrow, Tanaka!' }); // first attempt gets 429
+    finalize = () => socket.send(JSON.stringify({ type: 'final', id: 'one', text: 'See you tomorrow, Tanaka!' })); // first attempt gets 429
     let turn = 0;
     socket.onMessage(message => {
       if (typeof message !== 'string') return;
@@ -99,6 +99,7 @@ test('live translations persist across deltas, resume after idle, and finals ret
   // After an idle gap, new deltas still trigger live translation before the phrase ends.
   await expect(page.locator('#ja-caption')).toHaveText('[See you tomorrow, Tanaka]', { timeout: 4500 });
   await expect(page.locator('#en-state')).toHaveText('Original · live');
+  finalize();
   // The final phrase recovers from a busy server without a manual retry.
   await expect(page.locator('#ja-caption')).toHaveText('[See you tomorrow, Tanaka!]', { timeout: 5000 });
   await expect(page.getByRole('button', { name: 'Retry translation' })).toHaveCount(0);
@@ -184,4 +185,78 @@ test('local presentation translates a clause once and replaces it with the final
   await expect(page.locator('#ja-caption')).toHaveText('確定訳');
   await expect(page.locator('#history')).toContainText('確定訳');
   expect(texts).toEqual([first, final]);
+});
+test('phone calls preview complete Japanese sentences and translate numeric replies in English', async ({ page, context }) => {
+  await context.grantPermissions(['microphone']);
+  await page.route('/api/status', route => route.fulfill({ json: { configured: true, provider: 'local', continuous: true, liveTranslation: false, sampleRate: 16000 } }));
+  const requests = [];
+  await page.route('/api/phone', route => {
+    const { task } = route.request().postDataJSON();
+    const reply = { en: 'Yes', ja: 'はい', romaji: 'Hai' };
+    return route.fulfill({ json: task === 'compose' ? reply : task === 'summary' ? { summary: 'Test summary' } : { replies: [reply, reply, reply], notes: 'Test notes' } });
+  });
+  await page.route('/api/translate', route => {
+    const input = route.request().postDataJSON();
+    requests.push(input);
+    return route.fulfill({ json: { source: 'ja', ja: input.text, en: input.text === '0' ? 'Zero' : input.text.includes('明日') ? 'Hello. Tomorrow.' : 'Hello.' } });
+  });
+  let send;
+  await page.routeWebSocket('**/api/listen/phone', socket => {
+    send = event => socket.send(JSON.stringify(event));
+    send({ type: 'ready' });
+    socket.onMessage(data => {
+      if (typeof data === 'string' && JSON.parse(data).type === 'finish') send({ type: 'finished' });
+    });
+  });
+  await page.goto('/');
+  await page.locator('#direction').selectOption('phone');
+  await expect(page.locator('#phone-tip')).toBeVisible();
+  await page.locator('#start').click();
+  await expect(page.locator('#stage-label')).toHaveText('LIVE PHONE CALL');
+  await page.keyboard.down('Space');
+  await expect(page.locator('#mute')).toContainText('Muted');
+  await page.keyboard.up('Space');
+  await expect(page.locator('#mute')).toContainText('Hold');
+  send({ type: 'partial', id: '1', delta: 'もしもし。明日' });
+  await expect(page.locator('#en-caption')).toHaveText('Hello.');
+  await expect(page.locator('#count')).toHaveText('0 phrases');
+  send({ type: 'final', id: '1', text: 'もしもし。明日です。' });
+  await expect(page.locator('#en-caption')).toHaveText('Hello. Tomorrow.');
+  send({ type: 'final', id: '2', text: '0' });
+  await expect(page.locator('#en-caption')).toHaveText('Zero');
+  await expect(page.locator('#ja-state')).toHaveText('Original · complete');
+  expect(requests.map(r => r.text)).toEqual(['もしもし。', 'もしもし。明日です。', '0']);
+  expect(requests.every(r => r.phone && !r.presentation)).toBe(true);
+  expect(requests.at(-1).context).toEqual(['もしもし。明日です。']);
+  await expect(page.locator('#notes')).toContainText('Test notes');
+  await expect(page.locator('#replies [lang=ja-Latn]')).toHaveText(['Hai','Hai','Hai']);
+  await page.locator('#message').fill('Yes');
+  await page.locator('#compose button').click();
+  await expect(page.locator('#spoken')).toContainText('Hai');
+  await page.locator('#start').click();
+  await expect(page.locator('#status-text')).toHaveText('Session paused');
+});
+
+test('phone sample shows readable replies and notes without a microphone', async ({ page }) => {
+  await page.route('/api/status', r => r.fulfill({ json: { provider: 'local', configured: true } }));
+  await page.goto('/');
+  await page.locator('#direction').selectOption('phone');
+  await page.locator('#demo').click();
+  await expect(page.locator('#question')).toBeVisible({ timeout: 9000 });
+  await expect(page.locator('#replies')).toContainText('Hai, daijōbu desu.');
+  await expect(page.locator('#notes')).toContainText('3 PM');
+  await expect(page.locator('#rescue [lang=ja-Latn]')).toHaveCount(5);
+  await page.locator('#demo').click();
+  await expect(page.locator('#summary')).toContainText('Sample summary');
+  await page.locator('#clear').click();
+  await expect(page.locator('#replies')).toBeEmpty();
+});
+
+test('Mac launcher opens local phone mode without listening', async ({ page }) => {
+  await page.route('/api/status', route => route.fulfill({ json: { provider: 'local', configured: true } }));
+  await page.goto('/#phone');
+  await expect(page.locator('#direction')).toHaveValue('phone');
+  await expect(page.locator('#assistant')).toBeVisible();
+  await expect(page.locator('#level')).toHaveText('Microphone off');
+  await expect(page.locator('#start')).toContainText('Start listening');
 });

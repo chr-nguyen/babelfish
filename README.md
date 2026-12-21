@@ -11,6 +11,14 @@ It runs **entirely on this computer**: speech recognition and translation are lo
 
 An optional OpenAI cloud mode also exists in the code, but it has never been run with a real API key (see [Optional: OpenAI cloud mode](#optional-openai-cloud-mode-untested)).
 
+## Open on this Mac
+
+Double-click **Babelfish** on the Desktop. The launcher starts the local speech and Qwen servers and opens [Phone call mode](http://localhost:3031/#phone) in Chrome once ready. Click **Start listening** when you want the microphone on. No API key or separate Qwen app is needed.
+
+Keep the Babelfish window open. **Open captions** reopens the browser page. **Quit Babelfish** stops the app and any model servers it started. Closing the browser tab alone leaves them available for the next call.
+
+The Desktop shortcut points to the app in this project. Keep the folder in place. To rebuild after changing Node installations, run `scripts/mac/build.sh` from the project with Node 22+ and the Xcode command line tools installed. It records the current Node location in the app. The launcher uses the same model files as the manual setup below. If startup fails, check `.benchmark/launcher.log`, `.benchmark/nemo.log` and `.benchmark/llama.log`.
+
 ## Run locally
 
 Requires Node.js 22+, a recent Chromium-based browser (Chrome is tested), and either an **Apple Silicon Mac** or **Linux x86_64**.
@@ -58,6 +66,24 @@ In local mode, choose a **Caption mode** before starting the microphone. It is l
 - **Early preview:** while a long sentence is still being spoken, the app can show one provisional Japanese translation of its first clause. It waits for a safe boundary, such as a sentence end or ", but the …". It does not stop at abbreviations (Dr., U.S., a.m.), at initials (John F.), or after a clause that the rest of the sentence could change ("if …", "not only … but"). A preview is only sent when the translator is idle, so it never delays a finished sentence.
 - When the sentence ends, the full sentence is translated and replaces the preview. History and **Save text** only ever contain final translations.
 - **Glossary:** weekday names have built-in translations. Add your own with `BABELFISH_GLOSSARY` pointing to a JSON object, for example `{"partition wall": "間仕切り壁", "BIM": "BIM"}`. Only terms that appear as whole words in the sentence are added to the prompt (case-insensitive). The server refuses to start if the file isn't a JSON object of strings.
+
+**Phone call · JA → EN** is for incoming Japanese calls in local mode.
+1. Put your phone on speaker near the computer and select the microphone that can hear the caller. If you already route call audio to a virtual microphone, select that input instead.
+2. Choose **Phone call · JA → EN** and click **Start listening**. You can also try a sample call with the microphone off.
+3. Read English alongside the Japanese transcript. Click **Stop listening** when the call ends. Use **Clear** to remove the captions from the page.
+
+Babelfish only hears the selected input. It has no direct access to your phone and cannot separate voices on speakerphone. Your own speech may also be transcribed as Japanese. Use Conversation mode if you need English replies translated back into Japanese.
+
+Recognition stays in Japanese and translation stays in English even for digits or mixed-script names. The translator uses up to two prior lines from the same call and is prompted to preserve short replies, corrections, dates, amounts and leading zeros. Confirm important numbers with the caller. When the translator is idle, the first sentence ending in 。！？!? can appear as an English preview before the speech recognizer finalizes the turn. Only final translations go into history and saved text.
+
+**Phone assistant**
+
+Select a topic before starting. The main view shows three quick responses after each completed phrase, then requests tailored replies and notes from the local model when caption translation is idle. New captions interrupt this background work. During fast exchanges you may see only the quick phrases. Use the main view for reply assistance and fullscreen for captions alone.
+
+- Read the English meaning, Japanese and romaji together. Generated replies use the local Kuromoji dictionary. Long vowels can appear doubled (aa, oo) or with macrons (ā, ō) on prepared cards. Readings, especially names and counters, can be wrong.
+- Hold **Space** outside text fields and controls, or hold **Hold to speak**, while answering. This mutes only Babelfish's input. Release to resume captions. The volume indicator reports silence and near-clipping levels.
+- Type an English message and choose **Translate reply** for Japanese and romaji. Nothing is spoken or sent to the caller.
+- Check the notes for details and menu options. Stop listening to get an English summary. The assistant uses running notes and recent transcript excerpts. Verify suggestions and important details. **Save text** exports the caption history only. **Clear** removes notes and replies along with the transcript.
 
 **Conversation · EN ↔ JA**: for a two-way discussion.
 - The language of each sentence is detected automatically, and it is translated into the other language.
