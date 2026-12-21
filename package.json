@@ -16,6 +16,7 @@
     "local": "scripts/start-local.sh"
   },
   "dependencies": {
+    "kuromoji": "^0.1.2",
     "ws": "^8.18.3"
   },
   "devDependencies": {
